@@ -373,3 +373,22 @@ async def chat_completions(
     return JSONResponse(content=response.model_dump(), headers=headers)
 
 
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="OpenAI-compatible proxy gateway")
+    parser.add_argument(
+        "--config",
+        default=os.getenv("GATEWAY_CONFIG", str(DEFAULT_CONFIG)),
+        help="Path to gateway.ini (default: ./gateway.ini)",
+    )
+    args = parser.parse_args()
+
+    config = load_config(args.config)
+    app.state.config_path = str(args.config)
+
+    import uvicorn
+
+    print(
+        f"Gateway listening on http://{config.host}:{config.port} "
+        f"({len(config.model_groups)} models, {len(config.fallbacks)} fallback chains)"
+    )
+    uvicorn.run(app, host=config.host, port=config.port, log_level="warning", workers=1)
