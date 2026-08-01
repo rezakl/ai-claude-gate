@@ -319,3 +319,57 @@ async def list_models(
     return {"object": "list", "data": data}
 
 
+async def _stream(response: Any) -> AsyncIterator[str]:
+    try:
+        async for chunk in response:
+            if hasattr(chunk, "model_dump_json"):
+                payload = chunk.model_dump_json(exclude_none=True)
+            else:
+                payload = json.dumps(chunk, default=str)
+            yield f"data: {payload}\n\n"
+    except Exception as exc:  # noqa: BLE001
+        yield f"data: {json.dumps({'error': {'message': str(exc), 'type': 'stream_error'}})}\n\n"
+    yield "data: [DONE]\n\n"
+
+
+@app.post("/v1/chat/completions")
+async def chat_completions(
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> Any:
+    cfg: GatewayConfig = request.app.state.config
+    _check_auth(cfg, authorization)
+    try:
+        body: dict[str, Any] = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON body")
+
+    model = body.pop("model", None)
+    if not model:
+        raise HTTPException(status_code=400, detail="Missing 'model'")
+    if model not in cfg.model_groups:
+        raise HTTPException(
+            status_code=404,
+            detail={"message": f"Unknown model '{model}'", "available": sorted(cfg.model_groups)},
+        )
+
+    stream = bool(body.pop("stream", False))
+    router: Router = request.app.state.router
+    headers: dict[str, str] = {}
+
+    try:
+        response = await router.acompletion(model=model, stream=stream, **body)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(
+            status_code=502,
+            content={"error": {"message": str(exc), "type": type(exc).__name__}},
+            headers=headers,
+        )
+
+    if stream:
+        return StreamingResponse(
+            _stream(response), media_type="text/event-stream", headers=headers
+        )
+    return JSONResponse(content=response.model_dump(), headers=headers)
+
+
