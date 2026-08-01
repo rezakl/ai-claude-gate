@@ -24,7 +24,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator
 
+import httpx
 from dotenv import load_dotenv
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from litellm import Router
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG = BASE_DIR / "gateway.ini"
@@ -206,5 +210,112 @@ def load_config(path: str | Path = DEFAULT_CONFIG) -> GatewayConfig:
             cfg.fallbacks.append({primary: targets})
 
     return cfg
+
+
+def _model_list(cfg: GatewayConfig) -> list[dict[str, Any]]:
+    model_list: list[dict[str, Any]] = []
+    for group, deployments in cfg.model_groups.items():
+        for dep in deployments:
+            provider = cfg.providers[dep.provider]
+            # OpenRouter uses its native prefix; every other provider is treated
+            # as an OpenAI-compatible endpoint.
+            prefix = "openrouter/" if dep.provider == "openrouter" else "openai/"
+            params: dict[str, Any] = {
+                "model": f"{prefix}{dep.model}",
+                "api_key": provider.api_key,
+            }
+            if provider.api_base:
+                params["api_base"] = provider.api_base
+            if dep.weight is not None:
+                params["weight"] = dep.weight
+            model_list.append({"model_name": group, "litellm_params": params})
+    return model_list
+
+
+# ---------------------------------------------------------------------------
+# App
+# ---------------------------------------------------------------------------
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    cfg = load_config(app.state.config_path)
+    app.state.config = cfg
+    app.state.http = httpx.AsyncClient(
+        # Long-lived Anthropic streams: no read timeout, generous write timeout.
+        timeout=httpx.Timeout(connect=15.0, read=None, write=60.0, pool=15.0),
+        follow_redirects=False,
+    )
+    # provider -> monotonic deadline; set after 401/403/5xx and connection errors.
+    app.state.anthropic_cooldowns = {}
+    app.state.router = Router(
+        model_list=_model_list(cfg),
+        fallbacks=cfg.fallbacks,
+        num_retries=cfg.max_retries,
+        timeout=cfg.request_timeout,
+        cooldown_time=cfg.cooldown_time,
+        allowed_fails=cfg.allowed_fails,
+        routing_strategy=cfg.routing_strategy,
+        set_verbose=False,
+    )
+    yield
+    await app.state.http.aclose()
+    await app.state.router.aclose()
+
+
+app = FastAPI(title="AI Gateway", version="2.0.0", lifespan=lifespan)
+app.state.config_path = os.getenv("GATEWAY_CONFIG", str(DEFAULT_CONFIG))
+
+
+def _check_auth(
+    cfg: GatewayConfig,
+    authorization: str | None,
+    x_api_key: str | None = None,
+) -> None:
+    if not cfg.api_key:
+        return
+    token = ""
+    if authorization and authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+    elif x_api_key:
+        # Anthropic SDK / Claude Code send x-api-key when ANTHROPIC_API_KEY is set.
+        token = x_api_key.strip()
+    if token != cfg.api_key:
+        raise HTTPException(status_code=401, detail="Invalid API key")
+
+
+# ---------------------------------------------------------------------------
+# Endpoints
+# ---------------------------------------------------------------------------
+@app.get("/health")
+async def health(request: Request) -> dict[str, Any]:
+    cfg: GatewayConfig = request.app.state.config
+    return {
+        "status": "ok",
+        "models": len(cfg.model_groups),
+        "providers": {
+            name: bool(provider.api_key) for name, provider in cfg.providers.items()
+        },
+        "routing_strategy": cfg.routing_strategy,
+        "anthropic": {
+            "enabled": cfg.anthropic.enabled,
+            "passthrough": cfg.anthropic.passthrough,
+            "claude_guard": True,
+            "aliases": sorted(cfg.anthropic.aliases),
+        },
+    }
+
+
+@app.get("/v1/models")
+async def list_models(
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    cfg: GatewayConfig = request.app.state.config
+    _check_auth(cfg, authorization)
+    now = int(time.time())
+    data = [
+        {"id": name, "object": "model", "created": now, "owned_by": "gateway"}
+        for name in sorted(cfg.model_groups)
+    ]
+    return {"object": "list", "data": data}
 
 
