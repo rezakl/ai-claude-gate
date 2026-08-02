@@ -332,9 +332,18 @@ def _resolve_anthropic_targets(
         return exact
     best_key: str | None = None
     for key in cfg.anthropic.aliases:
-        if normalised.startswith(key) and (
-            best_key is None or len(key) > len(best_key)
-        ):
+        if normalised.startswith(key):
+            matched = True
+        else:
+            # Dated/legacy IDs: claude-3-5-sonnet-20241022 has no "claude-sonnet"
+            # prefix, so also match by tier ("sonnet", "opus", "haiku").
+            tier = key.split("-", 1)[1] if key.startswith("claude-") else ""
+            matched = bool(
+                tier
+                and normalised.startswith("claude")
+                and tier in normalised
+            )
+        if matched and (best_key is None or len(key) > len(best_key)):
             best_key = key
     return cfg.anthropic.aliases[best_key] if best_key else None
 
