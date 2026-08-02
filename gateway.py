@@ -452,6 +452,43 @@ async def _read_anthropic_body(request: Request) -> dict[str, Any]:
     return body
 
 
+def _estimate_input_tokens(body: dict[str, Any]) -> int:
+    """Rough local token count for /v1/messages/count_tokens fallbacks."""
+    parts: list[str] = []
+    system = body.get("system")
+    if isinstance(system, str):
+        parts.append(system)
+    elif isinstance(system, list):
+        for block in system:
+            if isinstance(block, dict) and isinstance(block.get("text"), str):
+                parts.append(block["text"])
+    for message in body.get("messages") or []:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if isinstance(block.get("text"), str):
+                    parts.append(block["text"])
+                elif isinstance(block.get("content"), str):
+                    parts.append(block["content"])
+                elif block.get("input") is not None:
+                    parts.append(json.dumps(block["input"], ensure_ascii=False))
+    if body.get("tools"):
+        parts.append(json.dumps(body["tools"], ensure_ascii=False))
+    text = "\n".join(parts)
+    try:
+        import tiktoken
+
+        return max(1, len(tiktoken.get_encoding("cl100k_base").encode(text)))
+    except Exception:  # noqa: BLE001
+        return max(1, (len(text) + 3) // 4)
+
+
 async def _forward_anthropic(
     request: Request,
     body: dict[str, Any],
@@ -663,6 +700,72 @@ async def anthropic_messages(
     targets = _anthropic_targets_for(cfg, body.get("model"))
     extra = {}
     return await _forward_anthropic(request, body, targets, extra)
+
+
+@app.post("/v1/messages/count_tokens")
+async def anthropic_count_tokens(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="x-api-key"),
+) -> Any:
+    """Proxy Anthropic token counting, with a local estimate when unsupported."""
+    cfg: GatewayConfig = request.app.state.config
+    _check_auth(cfg, authorization, x_api_key)
+    if not cfg.anthropic.enabled:
+        raise HTTPException(
+            status_code=404, detail="Anthropic Messages endpoint is disabled"
+        )
+
+    body = await _read_anthropic_body(request)
+    targets = _anthropic_targets_for(cfg, body.get("model"))
+    extra = {}
+    client: httpx.AsyncClient = request.app.state.http
+    cooldowns: dict[str, float] = getattr(
+        request.app.state, "anthropic_cooldowns", {}
+    )
+    now = time.monotonic()
+    active = [t for t in targets if cooldowns.get(t.provider, 0.0) <= now]
+    attempts = active or targets
+
+    for target in attempts:
+        provider = cfg.providers.get(target.provider)
+        if provider is None:
+            continue
+        try:
+            upstream = client.build_request(
+                "POST",
+                _anthropic_url(provider, "/messages/count_tokens"),
+                headers=_upstream_headers(request, provider, False),
+                json={**body, "model": target.model},
+            )
+            upstream.extensions["timeout"] = _anthropic_timeout(cfg, False)
+            response = await client.send(upstream)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("count_tokens failed on %s: %s", target.provider, exc)
+            cooldowns[target.provider] = time.monotonic() + 60.0
+            continue
+
+        status = response.status_code
+        content = response.content
+        content_type = response.headers.get("content-type", "application/json")
+        headers = _anthropic_response_headers(response, extra, False)
+        await response.aclose()
+        if status in (401, 403, 404, 408, 429, 500, 502, 503, 504):
+            # OpenRouter does not implement Anthropic token counting; other
+            # retryable failures are provider-specific too.
+            if status != 404:
+                cooldowns[target.provider] = time.monotonic() + 60.0
+            continue
+        return Response(
+            content=content,
+            status_code=status,
+            headers={**headers, "content-type": content_type},
+        )
+
+    return JSONResponse(
+        {"input_tokens": _estimate_input_tokens(body)},
+        headers=extra,
+    )
 
 
 async def _stream(response: Any) -> AsyncIterator[str]:
