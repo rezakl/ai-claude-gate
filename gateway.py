@@ -439,7 +439,10 @@ def _anthropic_response_headers(
         value = response.headers.get(name)
         if value:
             headers[name] = value
-
+    if stream:
+        encoding = response.headers.get("content-encoding")
+        if encoding:
+            headers["content-encoding"] = encoding
     return headers
 
 
