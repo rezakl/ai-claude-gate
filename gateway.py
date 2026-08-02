@@ -60,6 +60,23 @@ class Deployment:
 
 
 @dataclass
+class AnthropicTarget:
+    """One upstream that can serve an Anthropic Messages request."""
+
+    provider: str
+    model: str
+
+
+@dataclass
+class AnthropicConfig:
+    enabled: bool = True
+    passthrough: bool = False
+    default_provider: str = "openrouter"
+    # alias -> ordered targets (first = primary, rest = fallbacks)
+    aliases: dict[str, list[AnthropicTarget]] = field(default_factory=dict)
+
+
+@dataclass
 class GatewayConfig:
     host: str = "127.0.0.1"
     port: int = 4000
@@ -72,6 +89,7 @@ class GatewayConfig:
     providers: dict[str, Provider] = field(default_factory=dict)
     model_groups: dict[str, list[Deployment]] = field(default_factory=dict)
     fallbacks: list[dict[str, list[str]]] = field(default_factory=list)
+    anthropic: AnthropicConfig = field(default_factory=AnthropicConfig)
 
 
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
@@ -126,6 +144,30 @@ def _parse_deployment(raw: str, providers: dict[str, Provider]) -> Deployment:
     return Deployment(provider=provider, model=model.strip(), weight=weight)
 
 
+def _parse_anthropic_targets(
+    raw: str, providers: dict[str, Provider]
+) -> list[AnthropicTarget]:
+    """Parse 'provider:model | provider:model | ...' into an ordered target list."""
+    targets: list[AnthropicTarget] = []
+    for piece in raw.split("|"):
+        item = piece.strip()
+        if not item:
+            continue
+        provider, sep, model = item.partition(":")
+        provider, model = provider.strip(), model.strip()
+        if not sep or not provider or not model:
+            raise ConfigError(f"Invalid Anthropic target {item!r}; expected 'provider:model'")
+        if provider not in providers:
+            raise ConfigError(
+                f"Unknown provider '{provider}' in Anthropic target {item!r}; "
+                f"known providers: {', '.join(sorted(providers)) or '(none)'}"
+            )
+        targets.append(AnthropicTarget(provider=provider, model=model))
+    if not targets:
+        raise ConfigError(f"Anthropic mapping {raw!r} has no targets")
+    return targets
+
+
 def load_config(path: str | Path = DEFAULT_CONFIG) -> GatewayConfig:
     path = Path(path)
     if not path.is_file():
@@ -168,6 +210,43 @@ def load_config(path: str | Path = DEFAULT_CONFIG) -> GatewayConfig:
             api_key=_expand(parser[section].get("api_key", "")),
             anthropic_base=_expand(parser[section].get("anthropic_base", "")),
         )
+
+    # [anthropic]: Anthropic Messages API passthrough (Claude Code / Anthropic SDK).
+    # Claude model names are rewritten to cheap upstream models and are never
+    # forwarded to an expensive provider verbatim.
+    if parser.has_section("anthropic"):
+        section = parser["anthropic"]
+        cfg.anthropic.enabled = _as_bool(
+            section.get("enabled", "true"), "anthropic.enabled"
+        )
+        cfg.anthropic.passthrough = _as_bool(
+            section.get("passthrough", "false"), "anthropic.passthrough"
+        )
+        cfg.anthropic.default_provider = section.get(
+            "default_provider", cfg.anthropic.default_provider
+        ).strip()
+        for line in section.get("map", "").splitlines():
+            line = line.strip()
+            if not line or line.startswith(("#", ";")):
+                continue
+            alias, sep, raw_targets = line.partition("=")
+            alias = alias.strip().lower()
+            if not sep or not alias:
+                raise ConfigError(
+                    f"Invalid [anthropic] map line {line!r}; "
+                    f"expected 'alias = provider:model[ | provider:model]'"
+                )
+            cfg.anthropic.aliases[alias] = _parse_anthropic_targets(
+                raw_targets, cfg.providers
+            )
+        if (
+            cfg.anthropic.passthrough
+            and cfg.anthropic.default_provider not in cfg.providers
+        ):
+            raise ConfigError(
+                f"anthropic.default_provider '{cfg.anthropic.default_provider}' "
+                f"is not a known provider"
+            )
 
     # [model:<group>] with multi-line "deployments"
     for section in parser.sections():
@@ -230,6 +309,249 @@ def _model_list(cfg: GatewayConfig) -> list[dict[str, Any]]:
                 params["weight"] = dep.weight
             model_list.append({"model_name": group, "litellm_params": params})
     return model_list
+
+
+# ---------------------------------------------------------------------------
+# Anthropic Messages passthrough
+# ---------------------------------------------------------------------------
+def _normalise_model(model: str) -> str:
+    return model.strip().lower().removeprefix("anthropic/")
+
+
+def _is_claude_model(model: str) -> bool:
+    return "claude" in _normalise_model(model)
+
+
+def _resolve_anthropic_targets(
+    cfg: GatewayConfig, model: str
+) -> list[AnthropicTarget] | None:
+    """Return the configured cheap targets for a model name, or None."""
+    normalised = _normalise_model(model)
+    exact = cfg.anthropic.aliases.get(normalised)
+    if exact is not None:
+        return exact
+    best_key: str | None = None
+    for key in cfg.anthropic.aliases:
+        if normalised.startswith(key) and (
+            best_key is None or len(key) > len(best_key)
+        ):
+            best_key = key
+    return cfg.anthropic.aliases[best_key] if best_key else None
+
+
+def _anthropic_targets_for(cfg: GatewayConfig, model: Any) -> list[AnthropicTarget]:
+    if not isinstance(model, str) or not model.strip():
+        raise HTTPException(status_code=400, detail="Missing 'model'")
+
+    targets = _resolve_anthropic_targets(cfg, model)
+    if targets:
+        return targets
+
+    if _is_claude_model(model):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": (
+                        f"Claude model '{model}' has no cheap mapping. "
+                        f"Add it under [anthropic] map in gateway.ini."
+                    ),
+                },
+            },
+        )
+
+    if not cfg.anthropic.passthrough:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": (
+                        f"Unknown model '{model}'. Enable anthropic.passthrough "
+                        f"or add a mapping under [anthropic] map."
+                    ),
+                },
+            },
+        )
+
+    provider = cfg.anthropic.default_provider
+    if provider not in cfg.providers:
+        raise HTTPException(
+            status_code=500,
+            detail=f"anthropic.default_provider '{provider}' is not configured",
+        )
+    return [AnthropicTarget(provider=provider, model=model.strip())]
+
+
+def _anthropic_url(provider: Provider, path: str) -> str:
+    base = (provider.anthropic_base or provider.api_base).rstrip("/")
+    if not base:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Provider '{provider.name}' has no anthropic_base or api_base",
+        )
+    return f"{base}{path}" if base.endswith("/v1") else f"{base}/v1{path}"
+
+
+def _anthropic_timeout(cfg: GatewayConfig, stream: bool) -> dict[str, Any]:
+    """Per-request timeout: streams may idle, non-stream requests must not hang."""
+    return {
+        "connect": 15.0,
+        "read": None if stream else cfg.request_timeout,
+        "write": 60.0,
+        "pool": 15.0,
+    }
+
+
+def _upstream_headers(
+    request: Request, provider: Provider, stream: bool
+) -> dict[str, str]:
+    headers = {
+        "content-type": "application/json",
+        "accept": "text/event-stream" if stream else "application/json",
+        "x-api-key": provider.api_key,
+        "anthropic-version": request.headers.get("anthropic-version", "2023-06-01"),
+    }
+    for name in ("anthropic-beta", "anthropic-dangerous-direct-browser-access"):
+        value = request.headers.get(name)
+        if value:
+            headers[name] = value
+    return headers
+
+
+def _anthropic_response_headers(
+    response: httpx.Response, extra: dict[str, str], stream: bool
+) -> dict[str, str]:
+    headers = dict(extra)
+    for name in ("request-id", "retry-after"):
+        value = response.headers.get(name)
+        if value:
+            headers[name] = value
+
+    return headers
+
+
+async def _relay_anthropic(response: httpx.Response) -> AsyncIterator[bytes]:
+    try:
+        async for chunk in response.aiter_raw():
+            yield chunk
+    finally:
+        await response.aclose()
+
+
+async def _read_anthropic_body(request: Request) -> dict[str, Any]:
+    try:
+        body = json.loads(await request.body())
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=400, detail="Invalid JSON body")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="JSON body must be an object")
+    return body
+
+
+async def _forward_anthropic(
+    request: Request,
+    body: dict[str, Any],
+    targets: list[AnthropicTarget],
+    extra_headers: dict[str, str],
+) -> Response:
+    """Send an Anthropic Messages request upstream, falling back across targets."""
+    cfg: GatewayConfig = request.app.state.config
+    client: httpx.AsyncClient = request.app.state.http
+    stream = bool(body.get("stream"))
+    failures: list[str] = []
+    cooldowns: dict[str, float] = getattr(
+        request.app.state, "anthropic_cooldowns", {}
+    )
+    request.app.state.anthropic_cooldowns = cooldowns
+    now = time.monotonic()
+
+    # Skip providers that recently failed with a provider-specific error
+    # (bad key, key limit, model pool not permitted).  Try them anyway if every
+    # target is cooling down, so a cold gateway never refuses a request.
+    active = [t for t in targets if cooldowns.get(t.provider, 0.0) <= now]
+    attempts = active or targets
+
+    for target in attempts:
+        provider = cfg.providers.get(target.provider)
+        if provider is None:
+            failures.append(f"{target.provider}: unknown provider")
+            continue
+        payload = {**body, "model": target.model}
+        try:
+            upstream = client.build_request(
+                "POST",
+                _anthropic_url(provider, "/messages"),
+                headers=_upstream_headers(request, provider, stream),
+                params=request.query_params,
+                json=payload,
+            )
+            upstream.extensions["timeout"] = _anthropic_timeout(cfg, stream)
+            response = await client.send(upstream, stream=stream)
+        except Exception as exc:  # noqa: BLE001
+            cooldowns[target.provider] = time.monotonic() + 60.0
+            failures.append(
+                f"{target.provider}/{target.model}: {type(exc).__name__}: {exc}"
+            )
+            continue
+
+        # Provider-specific auth/permission and retryable failures: try the next
+        # target before any body bytes have reached the client.
+        if response.status_code in (401, 403, 408, 429, 500, 502, 503, 504):
+            detail = (await response.aread())[:300].decode("utf-8", "replace")
+            await response.aclose()
+            cooldowns[target.provider] = time.monotonic() + 60.0
+            failures.append(
+                f"{target.provider}/{target.model}: HTTP {response.status_code} {detail}"
+            )
+            continue
+
+        cooldowns.pop(target.provider, None)
+        content_type = response.headers.get("content-type", "application/json")
+
+        # Non-retryable client error: pass the upstream response through verbatim.
+        if response.status_code >= 400:
+            content = await response.aread()
+            await response.aclose()
+            return Response(
+                content=content,
+                status_code=response.status_code,
+                headers={
+                    **_anthropic_response_headers(response, extra_headers, False),
+                    "content-type": content_type,
+                },
+            )
+
+        headers = _anthropic_response_headers(response, extra_headers, stream)
+        if stream:
+            return StreamingResponse(
+                _relay_anthropic(response),
+                status_code=response.status_code,
+                headers={**headers, "content-type": content_type},
+            )
+        content = response.content
+        await response.aclose()
+        return Response(
+            content=content,
+            status_code=response.status_code,
+            headers={**headers, "content-type": content_type},
+        )
+
+    log.warning("anthropic upstreams failed: %s", "; ".join(failures))
+    return JSONResponse(
+        status_code=502,
+        content={
+            "type": "error",
+            "error": {
+                "type": "api_error",
+                "message": "All Anthropic upstreams failed: " + "; ".join(failures),
+            },
+        },
+        headers=extra_headers,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -317,6 +639,30 @@ async def list_models(
         for name in sorted(cfg.model_groups)
     ]
     return {"object": "list", "data": data}
+
+
+@app.post("/v1/messages")
+async def anthropic_messages(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="x-api-key"),
+) -> Any:
+    """Anthropic Messages passthrough for Claude Code / Anthropic SDK clients.
+
+    Claude model names are rewritten to cheap upstream models (see [anthropic]
+    map); every other field, header and SSE byte is forwarded untouched.
+    """
+    cfg: GatewayConfig = request.app.state.config
+    _check_auth(cfg, authorization, x_api_key)
+    if not cfg.anthropic.enabled:
+        raise HTTPException(
+            status_code=404, detail="Anthropic Messages endpoint is disabled"
+        )
+
+    body = await _read_anthropic_body(request)
+    targets = _anthropic_targets_for(cfg, body.get("model"))
+    extra = {}
+    return await _forward_anthropic(request, body, targets, extra)
 
 
 async def _stream(response: Any) -> AsyncIterator[str]:
